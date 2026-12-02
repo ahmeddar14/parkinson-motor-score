@@ -1,198 +1,161 @@
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
-from sklearn.model_selection import GroupKFold
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.metrics import root_mean_squared_error
 
 # ---------- Load ----------
-x_train = pd.read_csv("X_train_6ZIKlTY.csv")
-y_train = pd.read_csv("y_train_lXj6X5y.csv")
+x_train = pd.read_csv("X_train_6ZIKlTY.csv").merge(pd.read_csv("y_train_lXj6X5y.csv"), on="Index")
 x_test = pd.read_csv("X_test_oiZ2ukx.csv").drop(columns=["time_since_diagnosis"])
-
-x_train = x_train.merge(y_train, on="Index")
-x_test["target"] = np.nan
-
-# train and test are processed together for the per-visit features
 x_train["is_test"] = 0
 x_test["is_test"] = 1
+x_test["target"] = np.nan
 df = pd.concat([x_train, x_test], ignore_index=True)
 
+# ---------- Cleaning ----------
+df["cohort"] = (df["cohort"] == "B").astype(int)
+df["gene"] = df["gene"].map({"No Mutation": 0, "LRRK2+": 1, "GBA+": 2, "OTHER+": 3})
+df["age_at_diagnosis"] = df.groupby("patient_id")["age_at_diagnosis"].transform(lambda s: s.fillna(s.mean()))
+df["tsd"] = df["age"] - df["age_at_diagnosis"]
+df["treated"] = (df["ledd"].notna() | df["time_since_intake_on"].notna()
+                 | df["time_since_intake_off"].notna()).astype(int)
+df = df.sort_values(["patient_id", "age"]).reset_index(drop=True)
 
-# ---------- 1. Cleaning ----------
-def clean(df):
-    df = df.copy()
-    df["cohort"] = (df["cohort"] == "B").astype(int)
-    df["gene_known"] = df["gene"].notna().astype(int)
-    df["gene"] = df["gene"].map({"No Mutation": 0, "LRRK2+": 1, "GBA+": 2, "OTHER+": 3})
-
-    # missing age at diagnosis: use the patient's value if it exists in another visit
-    df["age_at_diagnosis"] = df.groupby("patient_id")["age_at_diagnosis"].transform(lambda s: s.fillna(s.mean()))
-    df["time_since_diagnosis"] = df["age"] - df["age_at_diagnosis"]
-
-    # untreated patient = no dose and no intake time
-    df["treated"] = (df["ledd"].notna() | df["time_since_intake_on"].notna()
-                     | df["time_since_intake_off"].notna()).astype(int)
-    df["has_off"] = df["off"].notna().astype(int)
-    df["has_on"] = df["on"].notna().astype(int)
-
-    df = df.sort_values(["patient_id", "age"]).reset_index(drop=True)
-    df["visit_num"] = df.groupby("patient_id").cumcount()
-    df["time_since_first_visit"] = df["age"] - df.groupby("patient_id")["age"].transform("min")
-    return df
-
-
-df = clean(df)
-
-# ---------- 2. Quick analysis ----------
-tr = df[df["is_test"] == 0]
-print("Mean target - OFF (untreated):", round((tr["target"] - tr["off"])[tr["treated"] == 0].mean(), 2))
-print("Mean target - OFF (treated)  :", round((tr["target"] - tr["off"])[tr["treated"] == 1].mean(), 2))
-print("Mean target - ON             :", round((tr["target"] - tr["on"]).mean(), 2))
-
-# split patients into 5 folds (the same split everywhere to avoid leaks)
+# 5 groups of patients for cross-validation
 patients = df["patient_id"].unique()
-rng = np.random.RandomState(0)
-fold_of = dict(zip(patients, rng.randint(0, 5, len(patients))))
-df["fold"] = df["patient_id"].map(fold_of)
+df["fold"] = df["patient_id"].map(dict(zip(patients, np.random.RandomState(0).randint(0, 5, len(patients)))))
+
+train = (df["is_test"] == 0).values
+y = df["target"].values
 
 
-# ---------- 3. Step 1: per-visit estimate ----------
-visit_cols = ["cohort", "sexM", "gene", "gene_known", "age_at_diagnosis", "age", "ledd",
-              "time_since_intake_on", "time_since_intake_off", "on", "off",
-              "time_since_diagnosis", "treated", "has_off", "has_on"]
-
-
-def step1(df):
+def predict_oof(columns, params, target=None):
     """Out-of-fold prediction for train, and a model on all of train for test."""
+    if target is None:
+        target = y
     pred = np.zeros(len(df))
-    train = df["is_test"] == 0
-    for k in range(5):
-        fit_rows = train & (df["fold"] != k)
-        val = train & (df["fold"] == k)
-        m = HistGradientBoostingRegressor(max_iter=400, learning_rate=0.05, random_state=0)
-        m.fit(df.loc[fit_rows, visit_cols], df.loc[fit_rows, "target"])
-        pred[val.values] = m.predict(df.loc[val, visit_cols])
-    m = HistGradientBoostingRegressor(max_iter=400, learning_rate=0.05, random_state=0)
-    m.fit(df.loc[train, visit_cols], df.loc[train, "target"])
-    test = df["is_test"] == 1
-    pred[test.values] = m.predict(df.loc[test, visit_cols])
+    for k in range(6):
+        if k < 5:
+            fit_rows = train & (df["fold"].values != k)
+            dest = train & (df["fold"].values == k)
+        else:
+            fit_rows = train
+            dest = ~train
+        m = HistGradientBoostingRegressor(random_state=0, **params)
+        m.fit(df.loc[fit_rows, columns], target[fit_rows])
+        pred[dest] = m.predict(df.loc[dest, columns])
     return pred
 
 
-df["p1"] = step1(df)
-tr = df[df["is_test"] == 0]
-print("RMSE step 1 (single visit):", round(root_mean_squared_error(tr["target"], tr["p1"]), 3))
+def rmse_train(col):
+    return round(root_mean_squared_error(y[train], df.loc[train, col]), 3)
 
 
-# ---------- 4. Smooth step 1 over all visits of the patient ----------
-def smooth_patient(age, p, degree):
-    """Fit a polynomial of p against age (lower degree if few visits)."""
-    n = len(age)
-    degree = min(degree, n - 1)
-    if degree <= 0:
-        return np.full(n, p.mean())
-    a = age - age.mean()
-    coef = np.polyfit(a, p, degree)
-    return np.polyval(coef, a)
+# ---------- Step 1: per-visit estimate ----------
+base = ["cohort", "sexM", "gene", "age_at_diagnosis", "age", "ledd", "time_since_intake_on",
+        "time_since_intake_off", "on", "off", "tsd", "treated"]
+P1 = {"max_iter": 500, "learning_rate": 0.05}
+df["p1"] = predict_oof(base, P1)
+df["e1"] = predict_oof(base, P1, target=np.where(train, np.abs(df["p1"] - y), 0))  # expected error
+print("RMSE step 1:", rmse_train("p1"))
+
+# ---------- Patient features ----------
+g = df.groupby("patient_id")
+df["vis"] = g.cumcount()
+df["nvis"] = g["age"].transform("count")
+df["trel"] = df["age"] - g["age"].transform("min")
+for c in ["on", "off", "p1"]:
+    df[c + "_pm"] = g[c].transform("mean")
+
+# full sequence of the patient: each visit sees all the others
+seq = []
+for j in range(12):
+    visit_j = df[df["vis"] == j].set_index("patient_id")
+    df[f"s_p{j}"] = df["patient_id"].map(visit_j["p1"])
+    df[f"s_dt{j}"] = df["patient_id"].map(visit_j["age"]) - df["age"]
+    seq += [f"s_p{j}", f"s_dt{j}"]
+    for c in ["on", "off", "time_since_intake_on", "time_since_intake_off", "ledd"]:
+        df[f"r_{c}{j}"] = df["patient_id"].map(visit_j[c])
+        seq.append(f"r_{c}{j}")
 
 
-def add_smoothing(df):
-    df = df.copy()
-    for degree in [1, 2]:
-        df[f"p1_smooth{degree}"] = np.nan
-    df["p1_slope"] = np.nan
-    for pid, idx in df.groupby("patient_id").groups.items():
-        age = df.loc[idx, "age"].values
-        p = df.loc[idx, "p1"].values
-        df.loc[idx, "p1_smooth1"] = smooth_patient(age, p, 1)
-        df.loc[idx, "p1_smooth2"] = smooth_patient(age, p, 2)
-        if len(idx) >= 2:
-            df.loc[idx, "p1_slope"] = np.polyfit(age, p, 1)[0]
-    g = df.groupby("patient_id")
-    df["n_visits"] = g["age"].transform("count")
-    df["p1_patient_mean"] = g["p1"].transform("mean")
-    df["p1_prev"] = g["p1"].shift(1)
-    df["p1_next"] = g["p1"].shift(-1)
-    df["p1_rolling_mean"] = g["p1"].transform(lambda s: s.rolling(3, center=True, min_periods=1).mean())
-    for col in ["on", "off", "ledd"]:
-        df[col + "_patient_mean"] = g[col].transform("mean")
-    df["off_interp"] = g[["age", "off"]].apply(
-        lambda s: pd.Series(np.interp(s["age"], s["age"][s["off"].notna()], s["off"][s["off"].notna()])
-                            if s["off"].notna().any() else np.nan, index=s.index)
-    ).reset_index(level=0, drop=True)
-    df["frac_off"] = g["has_off"].transform("mean")
-    return df
+# upper envelope: the measured OFF is almost always below the true value
+def envelope(a_all, a, v, degree, k):
+    a0 = a.mean()
+    degree = min(degree, len(a) - 1)
+    w = np.ones(len(a))
+    for it in range(15):
+        c = np.polyfit(a - a0, v, degree, w=w)
+        r = v - np.polyval(c, a - a0)
+        s = max(np.sqrt(np.mean(r[r > 0] ** 2)) if (r > 0).any() else 1, 1)
+        w = np.where(r < -k * s, 0.05, 1.0)
+    return np.polyval(c, a_all - a0)
 
 
-df = add_smoothing(df)
-tr = df[df["is_test"] == 0]
-print("RMSE smoothing degree 1   :", round(root_mean_squared_error(tr["target"], tr["p1_smooth1"]), 3))
-print("RMSE smoothing degree 2   :", round(root_mean_squared_error(tr["target"], tr["p1_smooth2"]), 3))
-
-# ---------- 5. Step 2: final model ----------
-final_cols = visit_cols + ["visit_num", "time_since_first_visit", "n_visits", "p1", "p1_smooth1",
-                           "p1_smooth2", "p1_slope", "p1_patient_mean", "p1_prev", "p1_next",
-                           "p1_rolling_mean", "on_patient_mean", "off_patient_mean", "ledd_patient_mean",
-                           "off_interp", "frac_off"]
-
-train = df[df["is_test"] == 0].reset_index(drop=True)
-test = df[df["is_test"] == 1].reset_index(drop=True)
-X = train[final_cols]
-y = train["target"].values
-
-
-def cv_score(params, n_folds=5):
-    scores = []
-    for k in range(n_folds):
-        fit_rows = train["fold"] != k
-        val = train["fold"] == k
-        m = HistGradientBoostingRegressor(random_state=0, **params)
-        m.fit(X[fit_rows], y[fit_rows])
-        scores.append(root_mean_squared_error(y[val], m.predict(X[val])))
-    return np.mean(scores)
+# clean / biased mixture: each OFF is either right (close to the target) or too low
+def em_fit(x_all, x, off, prior_mean, pi, s_rel, s_c0, s_c1, s_c2):
+    A = np.vander(x, 3, increasing=True)
+    mu0 = np.array([prior_mean, 2.7, 0.0])
+    P = np.diag([1 / s_c0 ** 2, 1 / s_c1 ** 2, 1 / s_c2 ** 2])
+    c = mu0.copy()
+    for it in range(30):
+        T = np.maximum(A @ c, 1.0)
+        sig = s_rel * T + 1.0
+        clean = pi * np.exp(-0.5 * ((off - T) / sig) ** 2) / (np.sqrt(2 * np.pi) * sig)
+        biased = (1 - pi) * (off <= T + sig) / T
+        r = clean / (clean + biased + 1e-12)
+        W = r / sig ** 2
+        c = np.linalg.solve(A.T @ (A * W[:, None]) + P, A.T @ (W * off) + P @ mu0)
+    return np.vander(x_all, 3, increasing=True) @ c, r.sum()
 
 
-base_params = {"max_iter": 600, "learning_rate": 0.05, "max_leaf_nodes": 31, "min_samples_leaf": 20}
-print("RMSE step 2 (base params) :", round(cv_score(base_params), 3))
+em_settings = {"em_a": (0.3, 0.1, 5, 1.0, 0.05), "em_b": (0.4, 0.1, 15, 2.5, 0.2), "em_c": (0.2, 0.12, 5, 1.0, 0.05)}
+new = {}
+for pid, idx in g.indices.items():
+    a = df["age"].values[idx]
+    x = a - a.mean()
+    for col in ["off", "on"]:
+        v = df[col].values[idx]
+        m = ~np.isnan(v)
+        for degree in [0, 1, 2]:
+            for k in [0.5, 1.0]:
+                key = f"env_{col}_d{degree}_k{k}"
+                new.setdefault(key, np.full(len(df), np.nan))
+                if m.sum() > degree:
+                    new[key][idx] = envelope(a, a[m], v[m], degree, k)
+        for name, f in [("max", np.max), ("q75", lambda z: np.quantile(z, 0.75)), ("q90", lambda z: np.quantile(z, 0.9))]:
+            new.setdefault(f"{col}_{name}", np.full(len(df), np.nan))
+            if m.any():
+                new[f"{col}_{name}"][idx] = f(v[m])
+    off = df["off"].values[idx]
+    m = ~np.isnan(off)
+    for name, setting in em_settings.items():
+        new.setdefault(name, np.full(len(df), np.nan))
+        new.setdefault(name + "_n", np.zeros(len(df)))
+        new[name][idx], new[name + "_n"][idx] = em_fit(x, x[m], off[m], df["p1_pm"].values[idx][0], *setting)
+for key, v in new.items():
+    df[key] = v
+for col in ["off", "on"]:
+    for w in [3, 5]:
+        df[f"{col}_rollmax{w}"] = g[col].transform(lambda s: s.rolling(w, center=True, min_periods=1).max())
+        new[f"{col}_rollmax{w}"] = None
+print("RMSE EM fit alone:", rmse_train("em_a"))
 
-rf = RandomForestRegressor(n_estimators=200, min_samples_leaf=3, max_features=0.5, n_jobs=-1, random_state=0)
-sc = []
-for k in range(5):
-    fit_rows, val = train["fold"] != k, train["fold"] == k
-    rf.fit(X[fit_rows].fillna(-1), y[fit_rows])
-    sc.append(root_mean_squared_error(y[val], rf.predict(X[val].fillna(-1))))
-print("RMSE step 2 RandomForest  :", round(np.mean(sc), 3))
+# ---------- Step 2: final model ----------
+columns = base + ["vis", "nvis", "trel", "e1", "p1", "on_pm", "off_pm", "p1_pm"] + seq + list(new)
+P2 = {"max_iter": 1000, "learning_rate": 0.03, "max_leaf_nodes": 63, "min_samples_leaf": 50,
+      "l2_regularization": 0.5, "max_features": 0.5}
+df["p2"] = predict_oof(columns, P2)
+print("RMSE step 2:", rmse_train("p2"))
 
-# ---------- 6. Hyper-parameter search (random search) ----------
-grid = {
-    "learning_rate": [0.02, 0.03, 0.05, 0.08],
-    "max_iter": [400, 800, 1200],
-    "max_leaf_nodes": [15, 31, 63, 127],
-    "min_samples_leaf": [10, 20, 50, 100],
-    "l2_regularization": [0.0, 0.5, 1.0, 5.0],
-    "max_features": [0.5, 0.8, 1.0],
-}
-rng = np.random.RandomState(1)
-best_score, best_params = cv_score(base_params), base_params
-for trial in range(25):
-    params = {key: values[rng.randint(len(values))] for key, values in grid.items()}
-    s = cv_score(params)
-    print(f"trial {trial:2d}  RMSE = {s:.4f}  {params}")
-    if s < best_score:
-        best_score, best_params = s, params
+# ---------- Step 3: final smoothing per patient (parabola) ----------
+df["pred"] = 0.0
+for pid, idx in df.groupby("patient_id").indices.items():
+    a = df["age"].values[idx] - df["age"].values[idx].mean()
+    df.loc[idx, "pred"] = np.polyval(np.polyfit(a, df["p2"].values[idx], min(2, len(idx) - 1)), a)
+print("Final RMSE (after smoothing):", rmse_train("pred"), "-> MSE:", round(rmse_train("pred") ** 2, 2))
 
-print("\nBest params :", best_params)
-print("Best CV RMSE:", round(best_score, 4))
-
-# ---------- 7. Final training (average of 5 seeds) + predictions ----------
-pred_test = np.zeros(len(test))
-for seed in range(5):
-    m = HistGradientBoostingRegressor(random_state=seed, **best_params)
-    m.fit(X, y)
-    pred_test += m.predict(test[final_cols]) / 5
-pred_test = np.clip(pred_test, 0, 132)
-
-predictions = pd.DataFrame({"Index": test["Index"].astype(int), "target": pred_test}).sort_values("Index")
-predictions["target"] = predictions["target"].round(2)
-predictions.to_csv("predictions.csv", index=False, sep=",", lineterminator="\n", encoding="utf-8")
+# ---------- Predictions ----------
+test = df[~train].sort_values("Index")
+predictions = pd.DataFrame({"Index": test["Index"].astype(int), "target": np.clip(test["pred"], 0, 132).round(2)})
+predictions.to_csv("predictions.csv", index=False, lineterminator="\n")
 print("Wrote predictions.csv:", predictions.shape)
