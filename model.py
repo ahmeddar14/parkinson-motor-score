@@ -58,12 +58,30 @@ df["p1"] = predict_oof(base, P1)
 df["e1"] = predict_oof(base, P1, target=np.where(train, np.abs(df["p1"] - y), 0))  # expected error
 print("RMSE step 1:", rmse_train("p1"))
 
+# ---------- Combined series S: OFF if present, else pseudo-OFF computed from ON ----------
+# OFF = target x D and ON = target x D x b: the ON/OFF ratio only depends on the medication (b)
+# it is learned on visits where both are measured (train + test, without the target)
+both = (df["on"].notna() & df["off"].notna() & (df["off"] > 0)).values
+cols_k = ["time_since_intake_on", "time_since_intake_off", "ledd", "tsd", "age", "cohort", "gene", "sexM"]
+mk = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, random_state=0)
+mk.fit(df.loc[both, cols_k], np.log((df["on"] + 0.5) / (df["off"] + 0.5))[both])
+df["k"] = mk.predict(df[cols_k])
+# patient factor rho (mean of the log residuals, shrunk towards 0)
+res_k = np.where(both, np.log((df["on"] + 0.5) / (df["off"] + 0.5)) - df["k"], np.nan)
+df["res_k"] = res_k
+gk = df.groupby("patient_id")["res_k"]
+df["rho"] = gk.transform("sum") / (gk.transform("count") + 2.0)
+df["pseudo_off"] = (df["on"] + 0.5) / np.exp(df["k"] + df["rho"]) - 0.5
+df["S"] = df["off"].fillna(df["pseudo_off"])
+df["S_is_off"] = df["off"].notna().astype(int)
+print("ON/OFF ratio: residual sd", np.nanstd(res_k).round(3))
+
 # ---------- Patient features ----------
 g = df.groupby("patient_id")
 df["vis"] = g.cumcount()
 df["nvis"] = g["age"].transform("count")
 df["trel"] = df["age"] - g["age"].transform("min")
-for c in ["on", "off", "p1"]:
+for c in ["on", "off", "p1", "S"]:
     df[c + "_pm"] = g[c].transform("mean")
 
 # full sequence of the patient: each visit sees all the others
@@ -73,7 +91,7 @@ for j in range(12):
     df[f"s_p{j}"] = df["patient_id"].map(visit_j["p1"])
     df[f"s_dt{j}"] = df["patient_id"].map(visit_j["age"]) - df["age"]
     seq += [f"s_p{j}", f"s_dt{j}"]
-    for c in ["on", "off", "time_since_intake_on", "time_since_intake_off", "ledd"]:
+    for c in ["on", "off", "time_since_intake_on", "time_since_intake_off", "ledd", "S", "S_is_off"]:
         df[f"r_{c}{j}"] = df["patient_id"].map(visit_j[c])
         seq.append(f"r_{c}{j}")
 
@@ -113,7 +131,7 @@ new = {}
 for pid, idx in g.indices.items():
     a = df["age"].values[idx]
     x = a - a.mean()
-    for col in ["off", "on"]:
+    for col in ["off", "on", "S"]:
         v = df[col].values[idx]
         m = ~np.isnan(v)
         for degree in [0, 1, 2]:
@@ -126,22 +144,24 @@ for pid, idx in g.indices.items():
             new.setdefault(f"{col}_{name}", np.full(len(df), np.nan))
             if m.any():
                 new[f"{col}_{name}"][idx] = f(v[m])
-    off = df["off"].values[idx]
-    m = ~np.isnan(off)
-    for name, setting in em_settings.items():
-        new.setdefault(name, np.full(len(df), np.nan))
-        new.setdefault(name + "_n", np.zeros(len(df)))
-        new[name][idx], new[name + "_n"][idx] = em_fit(x, x[m], off[m], df["p1_pm"].values[idx][0], *setting)
+    for series, pre in [("off", ""), ("S", "S")]:
+        off = df[series].values[idx]
+        m = ~np.isnan(off)
+        for name, setting in em_settings.items():
+            new.setdefault(pre + name, np.full(len(df), np.nan))
+            new.setdefault(pre + name + "_n", np.zeros(len(df)))
+            new[pre + name][idx], new[pre + name + "_n"][idx] = em_fit(x, x[m], off[m], df["p1_pm"].values[idx][0], *setting)
 for key, v in new.items():
     df[key] = v
-for col in ["off", "on"]:
+for col in ["off", "on", "S"]:
     for w in [3, 5]:
         df[f"{col}_rollmax{w}"] = g[col].transform(lambda s: s.rolling(w, center=True, min_periods=1).max())
         new[f"{col}_rollmax{w}"] = None
 print("RMSE EM fit alone:", rmse_train("em_a"))
+print("RMSE EM fit on S:", rmse_train("Sem_a"))
 
 # ---------- Step 2: final model ----------
-columns = base + ["vis", "nvis", "trel", "e1", "p1", "on_pm", "off_pm", "p1_pm"] + seq + list(new)
+columns = base + ["vis", "nvis", "trel", "e1", "p1", "on_pm", "off_pm", "p1_pm", "S_pm", "rho", "k", "pseudo_off", "S"] + seq + list(new)
 P2 = {"max_iter": 1000, "learning_rate": 0.03, "max_leaf_nodes": 63, "min_samples_leaf": 50,
       "l2_regularization": 0.5, "max_features": 0.5}
 df["p2"] = predict_oof(columns, P2)
